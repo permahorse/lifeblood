@@ -342,6 +342,18 @@ class SchedulerCore(NodeGraphHolderBase):
                 raise ValueError('task with specified id was not found')
             return dict(res)
 
+    async def get_task_state(self, task_id: int) -> TaskState:
+        """
+        get state of a given task
+        """
+        async with self.data_access.data_connection() as con:
+            con.row_factory = aiosqlite.Row
+            async with con.execute('SELECT "state" FROM tasks WHERE "id" == ?', (task_id,)) as cur:
+                res = await cur.fetchone()
+            if res is None:
+                raise ValueError('task with specified id was not found')
+            return TaskState(res['state'])
+
     async def task_name_to_id(self, name: str) -> List[int]:
         """
         get the list of task ids that have specified name
@@ -1248,7 +1260,15 @@ class SchedulerCore(NodeGraphHolderBase):
         :param state:
         :return:
         """
-        if state in (TaskState.IN_PROGRESS, TaskState.GENERATING, TaskState.POST_GENERATING):
+        if state not in (
+            TaskState.WAITING,
+            TaskState.READY,
+            TaskState.POST_WAITING,
+            TaskState.DONE,
+            TaskState.ERROR,
+            TaskState.WAITING_BLOCKED,
+            TaskState.POST_WAITING_BLOCKED,
+        ):
             self.__logger.error(f'cannot force task {task_ids} into state {state}')
             return
         if isinstance(task_ids, int):
