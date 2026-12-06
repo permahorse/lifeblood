@@ -180,11 +180,11 @@ class SchedulerUiProtocol(asyncio.StreamReaderProtocol):
         async def comm_get_task_state():
             task_id = struct.unpack('>Q', await reader.readexactly(8))[0]
             try:
-                data = await self.__scheduler.get_task_fields(task_id)
+                state = await self.__scheduler.get_task_state(task_id)
             except ValueError:
                 writer.write(struct.pack('>?I', False, 0))
             else:
-                writer.write(struct.pack('>?I', True, data['state']))
+                writer.write(struct.pack('>?I', True, state.value))
 
         async def comm_get_task_invocation():  # elif command == b'gettaskinvoc':
             task_id = struct.unpack('>Q', await reader.readexactly(8))[0]

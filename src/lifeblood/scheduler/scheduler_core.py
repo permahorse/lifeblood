@@ -342,6 +342,18 @@ class SchedulerCore(NodeGraphHolderBase):
                 raise ValueError('task with specified id was not found')
             return dict(res)
 
+    async def get_task_state(self, task_id: int) -> TaskState:
+        """
+        get state of a given task
+        """
+        async with self.data_access.data_connection() as con:
+            con.row_factory = aiosqlite.Row
+            async with con.execute('SELECT "state" FROM tasks WHERE "id" == ?', (task_id,)) as cur:
+                res = await cur.fetchone()
+            if res is None:
+                raise ValueError('task with specified id was not found')
+            return TaskState(res['state'])
+
     async def task_name_to_id(self, name: str) -> List[int]:
         """
         get the list of task ids that have specified name
