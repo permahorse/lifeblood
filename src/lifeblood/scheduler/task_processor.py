@@ -293,6 +293,12 @@ class TaskProcessor(SchedulerComponentBase):
             f'split: {_bench_point_11 - _bench_point_10}, '
             f'commit: {_bench_point_12 - _bench_point_11}')
 
+    async def _submitter_after_first_transaction_noop(self):
+        """
+        this exists only to be able to introduce delays in testing
+        """
+        return
+
     # submitter
     @atimeit()
     async def _submitter(self, task_row, worker_row):
@@ -385,6 +391,7 @@ class TaskProcessor(SchedulerComponentBase):
                     invocation_id = incur.lastrowid  # rowid should be an alias to id, acc to sqlite manual
                 await submit_transaction.commit()
             assert not submit_transaction.in_transaction, "logic failed, we must not be in transaction at this point"
+            await self._submitter_after_first_transaction_noop()  # this is noop outside of testing
             # first transaction complete here
             # at this point we've created a new invocation in INVOKING state
             # worker and task are still in INVOKING state too
