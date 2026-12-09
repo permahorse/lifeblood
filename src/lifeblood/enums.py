@@ -8,7 +8,7 @@ class NodeParameterType(Enum):
     STRING = 3
 
 
-class SchedulerMode(Enum):
+class ComponentOperatingMode(Enum):
     STANDARD = 0
     DORMANT = 1
 

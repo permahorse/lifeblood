@@ -1,7 +1,5 @@
 import os
 from pathlib import Path
-import time
-from datetime import datetime
 import json
 import itertools
 import asyncio
@@ -19,7 +17,6 @@ from ..hardware_resources import HardwareResources
 from ..invocationjob import Invocation, InvocationJob, Requirements
 from ..environment_resolver import EnvironmentResolverArguments
 from ..broadcasting import create_broadcaster
-from ..simple_worker_pool import SimpleWorkerPool
 from ..timestamp import global_timestamp_int
 from ..nethelpers import get_broadcast_addr_for, all_interfaces
 from ..worker_metadata import WorkerMetadata
@@ -29,19 +26,17 @@ from ..exceptions import *
 from ..node_dataprovider_base import NodeDataProvider
 from ..basenode_serialization import NodeSerializerBase, IncompatibleDeserializationMethod, FailedToDeserialize
 from ..enums import WorkerState, WorkerPingState, TaskState, InvocationState, WorkerType, \
-    SchedulerMode, TaskGroupArchivedState, SpawnStatus
+    ComponentOperatingMode, TaskGroupArchivedState, SpawnStatus
 from .. import aiosqlite_overlay
 from ..ui_protocol_data import TaskData, TaskDelta, IncompleteInvocationLogData, InvocationLogData
 
 from ..net_messages.address import DirectAddress, AddressChain
 from ..net_messages.message_processor import MessageProcessorBase
 from ..scheduler_config_provider_base import SchedulerConfigProviderBase
-from ..worker_pool_message_processor import WorkerPoolMessageProcessor
 
 from .data_access import DataAccess
 from .scheduler_component_base import SchedulerComponentBase
-from .pinger import Pinger
-from .ping_producer_base import PingProducerBase
+from ..sleepable_component_base import SleepableComponentBase
 from .task_processor import TaskProcessor
 from .ui_state_accessor import UIStateAccessor
 
@@ -70,7 +65,7 @@ class SchedulerCore(NodeGraphHolderBase):
                  legacy_task_protocol_factory: Callable[["SchedulerCore"], asyncio.StreamReaderProtocol],
                  ui_protocol_factory: Callable[["SchedulerCore"], asyncio.StreamReaderProtocol],
                  data_access: DataAccess,
-                 ping_producers: Iterable[PingProducerBase],
+                 pinger: SleepableComponentBase,
                  ):
         """
         TODO: add a docstring
@@ -114,7 +109,7 @@ class SchedulerCore(NodeGraphHolderBase):
             if not os.access(self.__external_log_location, os.X_OK | os.W_OK):
                 raise RuntimeError('cannot write to external log location provided')
 
-        self.__pinger: Pinger = Pinger(self, ping_producers=list(ping_producers))
+        self.__pinger = pinger
         self.task_processor: TaskProcessor = TaskProcessor(self)
         self.ui_state_access: UIStateAccessor = UIStateAccessor(self)
 
@@ -144,9 +139,6 @@ class SchedulerCore(NodeGraphHolderBase):
         self.__broadcasting_interval = self.__config_provider.broadcast_interval() or 0
         self.__broadcasting_servers = []
 
-        self.__worker_pool = None
-        self.__worker_pool_helpers_minimal_idle_to_ensure = self.__config_provider.scheduler_helpers_minimal()
-
         self.__event_loop = asyncio.get_running_loop()
         assert self.__event_loop is not None, 'Scheduler MUST be created within working event loop, in the main thread'
 
@@ -170,9 +162,9 @@ class SchedulerCore(NodeGraphHolderBase):
 
     def wake(self):
         """
-        scheduler may go into DORMANT mode when he things there's nothing to do
+        scheduler may go into DORMANT mode when he thinks there's nothing to do
         in that case wake() call exits DORMANT mode immediately
-        if wake is not called on some change- eventually scheduler will check it's shit and will decide to exit DORMANT mode on it's own, it will just waste some time first
+        if wake is not called on some change - eventually scheduler will check it's shit and will decide to exit DORMANT mode on it's own, it will just waste some time first
         if currently not in DORMANT mode - nothing will happen
 
         :return:
@@ -182,7 +174,7 @@ class SchedulerCore(NodeGraphHolderBase):
 
     def poke_task_processor(self):
         """
-        kick that lazy ass to stop it's waitings and immediately perform another processing iteration
+        kick that lazy ass to stop its waitings and immediately perform another processing iteration
         this is not connected to wake, __sleep and DORMANT mode,
         this is just one-time kick
         good to perform when task was changed somewhere async, outside of task_processor
@@ -194,8 +186,8 @@ class SchedulerCore(NodeGraphHolderBase):
     def poke_pinger(self):
         self.__pinger.poke()
 
-    def _component_changed_mode(self, component: SchedulerComponentBase, mode: SchedulerMode):
-        if component == self.task_processor and mode == SchedulerMode.DORMANT:
+    def _component_changed_mode(self, component: SchedulerComponentBase, mode: ComponentOperatingMode):
+        if component == self.task_processor and mode == ComponentOperatingMode.DORMANT:
             self.__logger.info('task processor switched to DORMANT mode')
             self.__pinger.sleep()
 
@@ -203,6 +195,8 @@ class SchedulerCore(NodeGraphHolderBase):
         """
         get scheduler's main message processor
         """
+        if self.__message_processor is None:
+            raise RuntimeError('message processor is not available before start')
         return self.__message_processor
 
     async def get_node_type_and_name_by_id(self, node_id: int) -> (str, str):
@@ -429,7 +423,6 @@ class SchedulerCore(NodeGraphHolderBase):
             # ensure all components stop first
             await self.__pinger.wait_till_stops()
             await self.task_processor.wait_till_stops()
-            await self.__worker_pool.wait_till_stops()
             await self.__ui_server.wait_closed()
             if self.__legacy_command_server is not None:
                 self.__legacy_command_server.close()
@@ -459,7 +452,7 @@ class SchedulerCore(NodeGraphHolderBase):
         self.__pinger.stop()
         self.task_processor.stop()
         self.ui_state_access.stop()
-        self.__worker_pool.stop()
+
         self.__server_closing_task = asyncio.create_task(_server_closer())  # we ensure worker pool stops BEFORE server, so workers have chance to report back
         self.__cleanup_tasks = [asyncio.create_task(_db_cache_writeback())]
         if self.__ui_server is not None:
@@ -504,14 +497,6 @@ class SchedulerCore(NodeGraphHolderBase):
 
         self.__message_processor = self.__message_processor_factory(self, self.__message_processor_addresses)
         await self.__message_processor.start()
-        worker_pool_message_proxy_address = (self.__message_processor_addresses[0].split(':', 1)[0], None)  # use same ip as scheduler's message processor, but default port
-        self.__worker_pool = SimpleWorkerPool(WorkerType.SCHEDULER_HELPER,
-                                        minimal_idle_to_ensure=self.__worker_pool_helpers_minimal_idle_to_ensure,
-                                        scheduler_address=self.server_message_address(DirectAddress(worker_pool_message_proxy_address[0])),
-                                        message_proxy_address=worker_pool_message_proxy_address,
-                                        message_processor_factory=WorkerPoolMessageProcessor,
-                                        )
-        await self.__worker_pool.start()
         #
         # broadcasting
         if self.__do_broadcasting:
@@ -544,12 +529,13 @@ class SchedulerCore(NodeGraphHolderBase):
         await self.ui_state_access.start()
         # run
         self.__all_components = \
-            asyncio.gather(self.task_processor.wait_till_stops(),
-                           self.__pinger.wait_till_stops(),
-                           self.ui_state_access.wait_till_stops(),
-                           self.__legacy_command_server.wait_closed(),  # TODO: shit being waited here below is very unnecessary
-                           self.__ui_server.wait_closed(),
-                           self.__worker_pool.wait_till_stops())
+            asyncio.gather(
+                self.task_processor.wait_till_stops(),
+                self.__pinger.wait_till_stops(),
+                self.ui_state_access.wait_till_stops(),
+                self.__legacy_command_server.wait_closed(),  # TODO: shit being waited here below is very unnecessary
+                self.__ui_server.wait_closed(),
+            )
 
         self.__started_event.set()
         # print information

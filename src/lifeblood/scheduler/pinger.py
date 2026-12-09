@@ -1,35 +1,46 @@
 import asyncio
 from datetime import datetime, timedelta
+
+from ..net_messages.message_processor import MessageProcessorBase
 from ..timestamp import global_timestamp_datetime
 from .. import logging
 from ..message_processor_ping_generic_handler import PingGenericClient
-from .scheduler_component_base import SchedulerComponentBase
+from ..sleepable_component_base import SleepableComponentBase
 from .ping_producer_base import PingEntity, PingProducerBase, PingEntityIdleness, PingReply
 from ..net_messages.address import AddressChain
 from ..net_messages.exceptions import MessageTransferError, MessageTransferTimeoutError
 
-from typing import Dict, Iterable, List, Optional, Tuple, TYPE_CHECKING
-
-if TYPE_CHECKING:  # TODO: maybe separate a subset of scheduler's methods to smth like SchedulerData class, or idunno, for now no obvious way to separate, so having a reference back
-    from .scheduler_core import SchedulerCore
+from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
 
-class Pinger(SchedulerComponentBase):
+class Pinger(SleepableComponentBase):
     def __init__(
             self,
-            scheduler: "SchedulerCore",
             ping_producers: Iterable[PingProducerBase],
+            message_processor_getter: Callable[[], MessageProcessorBase],
+            ping_interval: float,
+            ping_idle_interval: float,
+            ping_off_interval: float,
+            dormant_mode_ping_interval_multiplier: float,
     ):
-        super().__init__(scheduler)
+        """
+        message_processor_getter: Callable to get a reference to a MessageProcessor to be used to send ping messages.
+                                  This will only be used when the component starts.
+        """
+        super().__init__()
         self.__pinger_logger = logging.get_logger('scheduler.worker_pinger')
 
-        self.__ping_interval, self.__ping_idle_interval, self.__ping_off_interval, self.__dormant_mode_ping_interval_multiplier = self.scheduler.config_provider.ping_intervals()
+        self.__ping_interval = ping_interval
+        self.__ping_idle_interval = ping_idle_interval
+        self.__ping_off_interval = ping_off_interval
+        self.__dormant_mode_ping_interval_multiplier = dormant_mode_ping_interval_multiplier
         self.__ping_interval_mult = 1
 
         self.__producers: List[PingProducerBase] = list(ping_producers)
+        self.__message_processor_getter = message_processor_getter
 
     def _main_task(self):
-        return self.pinger()
+        return self.__pinger()
 
     def _my_sleep(self):
         self.__ping_interval_mult = self.__dormant_mode_ping_interval_multiplier
@@ -38,11 +49,11 @@ class Pinger(SchedulerComponentBase):
         self.__ping_interval_mult = 1
         self.poke()
 
-    async def _ping_awaiter(self, entity: PingEntity, promised_period: Optional[float]) -> PingReply:
+    async def __ping_awaiter(self, entity: PingEntity, promised_period: Optional[float]) -> PingReply:
         exc = None
         data = None
         try:
-            with PingGenericClient.get_worker_control_client(entity.address(), self.scheduler.message_processor()) as client:  # type: PingGenericClient
+            with PingGenericClient.get_worker_control_client(entity.address(), self.__message_processor_getter()) as client:
                 data = (await client.ping(
                     entity.ping_data(),
                     max_seconds_till_next_ping=promised_period,
@@ -65,7 +76,7 @@ class Pinger(SchedulerComponentBase):
 
     #
     # pinger task
-    async def pinger(self):
+    async def __pinger(self):
         """
         one of main constantly running coroutines
         responsible for pinging all the workers once in a while in separate tasks each
@@ -131,7 +142,7 @@ class Pinger(SchedulerComponentBase):
                     await producer.entity_accepted(entity)
                     ping_interval = default_ping_interval
                     promised_ping_intervals[entity.address()] = nowtime, ping_interval
-                    tasks[entity.address()] = (asyncio.create_task(self._ping_awaiter(
+                    tasks[entity.address()] = (asyncio.create_task(self.__ping_awaiter(
                         entity,
                         ping_interval,
                     )), entity, producer)

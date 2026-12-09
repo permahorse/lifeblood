@@ -1,16 +1,17 @@
 import asyncio
 from datetime import datetime, timedelta
 from contextlib import contextmanager
+
+from .net_messages.message_processor import MessageProcessorBase
 from .timestamp import global_timestamp_float, global_timestamp_datetime
 from .net_messages.address import AddressChain
 from .net_messages.messages import Message
-from .net_messages.impl.tcp_simple_command_message_processor import TcpCommandMessageProcessor
 from .net_messages.impl.message_haldlers import CommandMessageHandlerBase
 from .net_messages.impl.clients import CommandJsonMessageClient
 from .logging import get_logger
 from .config import get_config
 
-from typing import Dict, Optional, Tuple
+from typing import Dict, Generator, Optional, Tuple
 
 
 class PingGenericHandler(CommandMessageHandlerBase):
@@ -134,7 +135,7 @@ class PingGenericClient:
 
     @classmethod
     @contextmanager
-    def get_worker_control_client(cls, worker_address: AddressChain, processor: TcpCommandMessageProcessor) -> "PingGenericClient":
+    def get_worker_control_client(cls, worker_address: AddressChain, processor: MessageProcessorBase) -> Generator["PingGenericClient"]:
         with processor.message_client(worker_address) as message_client:
             yield PingGenericClient(message_client)
 
