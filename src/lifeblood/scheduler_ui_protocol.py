@@ -494,7 +494,7 @@ class SchedulerUiProtocol(asyncio.StreamReaderProtocol):
             try:
                 top_package_path = data_provider.loaded_packages_paths()[0]
                 data_provider.set_settings_as_default_in_existing_package(top_package_path, node_type_name, settings_name)
-            except RuntimeError:
+            except RuntimeError as e:
                 self.__logger.error(f'failed to set node default settings: {str(e)}')
                 writer.write(b'\0')
             else:
